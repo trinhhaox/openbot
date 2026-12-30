@@ -77,6 +77,9 @@ function ExternalChannelsPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const [kind, setKind] = useState<ExternalChannelKind>("zalo_oa");
+  const [deliveryMode, setDeliveryMode] = useState<"webhook" | "polling">(
+    "polling",
+  );
   const [name, setName] = useState("");
   const [agentId, setAgentId] = useState("");
   const [appId, setAppId] = useState("");
@@ -113,6 +116,7 @@ function ExternalChannelsPage() {
 
   const resetForm = () => {
     setKind("zalo_oa");
+    setDeliveryMode("polling");
     setName("");
     setAgentId("");
     setAppId("");
@@ -153,7 +157,7 @@ function ExternalChannelsPage() {
                   ? { refreshTokenCredentialId }
                   : {}),
               }
-            : {},
+            : { deliveryMode },
       });
       resetForm();
       setAdding(false);
@@ -309,6 +313,36 @@ function ExternalChannelsPage() {
                   </div>
                 ) : null}
 
+                {kind === "zalo_bot" ? (
+                  <Field>
+                    <FieldLabel htmlFor="zalo-bot-delivery-mode">
+                      Delivery mode
+                    </FieldLabel>
+                    <Select
+                      onValueChange={(value) =>
+                        setDeliveryMode(
+                          (value as "webhook" | "polling") ?? "polling",
+                        )
+                      }
+                      value={deliveryMode}
+                    >
+                      <SelectTrigger id="zalo-bot-delivery-mode">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="polling">
+                            Long-Polling (Internal LAN — no public HTTPS)
+                          </SelectItem>
+                          <SelectItem value="webhook">
+                            Webhook (Public HTTPS)
+                          </SelectItem>
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                ) : null}
+
                 <Field>
                   <FieldLabel htmlFor="zalo-token-cred">
                     {kind === "zalo_oa"
@@ -334,32 +368,34 @@ function ExternalChannelsPage() {
                   </Select>
                 </Field>
 
-                <Field>
-                  <FieldLabel htmlFor="zalo-secret-cred">
-                    {kind === "zalo_oa"
-                      ? "OA Webhook Secret credential"
-                      : "Bot Secret Token credential (X-Bot-Api-Secret-Token)"}
-                  </FieldLabel>
-                  <Select
-                    onValueChange={(value) =>
-                      setWebhookSecretCredentialId(value ?? "")
-                    }
-                    value={webhookSecretCredentialId}
-                  >
-                    <SelectTrigger id="zalo-secret-cred">
-                      <SelectValue placeholder="Select encrypted credential" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        {activeCredentials.map((cred) => (
-                          <SelectItem key={cred.id} value={cred.id}>
-                            {cred.provider} / {cred.keyId} ({cred.kind})
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </Field>
+                {kind === "zalo_oa" || deliveryMode === "webhook" ? (
+                  <Field>
+                    <FieldLabel htmlFor="zalo-secret-cred">
+                      {kind === "zalo_oa"
+                        ? "OA Webhook Secret credential"
+                        : "Bot Secret Token credential (X-Bot-Api-Secret-Token)"}
+                    </FieldLabel>
+                    <Select
+                      onValueChange={(value) =>
+                        setWebhookSecretCredentialId(value ?? "")
+                      }
+                      value={webhookSecretCredentialId}
+                    >
+                      <SelectTrigger id="zalo-secret-cred">
+                        <SelectValue placeholder="Select encrypted credential" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          {activeCredentials.map((cred) => (
+                            <SelectItem key={cred.id} value={cred.id}>
+                              {cred.provider} / {cred.keyId} ({cred.kind})
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                ) : null}
 
                 {kind === "zalo_oa" ? (
                   <Field>
@@ -494,6 +530,9 @@ function ExternalChannelsPage() {
         ) : (
           <PageRows>
             {bindings.data?.map((binding, index) => {
+              const isPolling =
+                binding.kind === "zalo_bot" &&
+                binding.config.deliveryMode === "polling";
               const webhookUrl = webhookUrlFor(binding);
               const hasRefreshToken =
                 binding.kind === "zalo_oa" &&
@@ -512,26 +551,30 @@ function ExternalChannelsPage() {
                         {agentNameById.get(binding.agentId) ?? binding.agentId}
                         {binding.kind === "zalo_oa"
                           ? ` · App ID: ${String(binding.config.appId ?? "—")}`
-                          : ""}{" "}
+                          : ` · Mode: ${isPolling ? "Polling (LAN)" : "Webhook"}`}{" "}
                         · {binding.enabled ? "Active" : "Disabled"}
                       </ItemDescription>
                       <p className="mt-1 font-mono text-muted-foreground text-xs">
-                        Webhook: {webhookUrl}
+                        {isPolling
+                          ? "Delivery: Background Long-Polling (no public webhook required)"
+                          : `Webhook: ${webhookUrl}`}
                       </p>
                     </ItemContent>
                     <ItemActions className="flex items-center gap-2">
-                      <Button
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(webhookUrl);
-                          setCopiedId(binding.id);
-                          setTimeout(() => setCopiedId(null), 2000);
-                        }}
-                        size="sm"
-                        variant="outline"
-                      >
-                        <IconCopy className="h-3.5 w-3.5" />
-                        {copiedId === binding.id ? "Copied" : "Copy webhook"}
-                      </Button>
+                      {!isPolling ? (
+                        <Button
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(webhookUrl);
+                            setCopiedId(binding.id);
+                            setTimeout(() => setCopiedId(null), 2000);
+                          }}
+                          size="sm"
+                          variant="outline"
+                        >
+                          <IconCopy className="h-3.5 w-3.5" />
+                          {copiedId === binding.id ? "Copied" : "Copy webhook"}
+                        </Button>
+                      ) : null}
                       <Button
                         onClick={() => {
                           setTestFeedback(null);

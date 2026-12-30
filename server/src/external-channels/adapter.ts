@@ -77,6 +77,13 @@ export type ExternalChannelAdapter = {
   }) => Promise<RefreshedTokenBundle>;
   /** Returns true when a sendReply error indicates an expired access token eligible for auto-refresh. */
   isTokenExpiredError?: (error: unknown) => boolean;
+  /** Optional long-polling hook (e.g. Zalo Bot Platform `getUpdates`) for internal LAN deployments without public HTTPS. */
+  pollUpdates?: (input: {
+    config: Record<string, unknown>;
+    accessToken: string;
+    timeoutSeconds?: number;
+    signal?: AbortSignal;
+  }) => Promise<{ messages: InboundExternalMessage[] }>;
 };
 
 export type ExternalChannelAdapterRegistry = {

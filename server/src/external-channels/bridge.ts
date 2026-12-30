@@ -6,7 +6,11 @@ import {
   decryptCredentialForUse,
   rotateCredential,
 } from "../credentials";
-import type { ExternalChannelAdapterRegistry } from "./adapter";
+import type {
+  ExternalChannelAdapterRegistry,
+  ExternalChannelBinding,
+  InboundExternalMessage,
+} from "./adapter";
 import type { ExternalAgentRunner } from "./ag-ui-runner";
 import type { ExternalChannelStore } from "./store";
 
@@ -53,6 +57,10 @@ export type ExternalChannelBridge = {
     headers: Headers;
     rawBody: string;
   }): Promise<WebhookHandleResult>;
+  processInboundMessage(input: {
+    binding: ExternalChannelBinding;
+    message: InboundExternalMessage;
+  }): Promise<WebhookHandleResult>;
   refreshToken(
     bindingId: string,
     actorUserId?: string,
@@ -65,11 +73,27 @@ export type ExternalChannelBridge = {
   }): Promise<TestMessageResult>;
 };
 
+const MAX_SEEN_EVENT_IDS = 1000;
+
 export function createExternalChannelBridge(
   deps: ExternalChannelBridgeDeps,
 ): ExternalChannelBridge {
   const mintThreadId =
     deps.mintThreadId ?? (() => `ext_thread_${crypto.randomUUID()}`);
+  const seenEventKeys = new Set<string>();
+
+  function rememberEvent(bindingId: string, eventId: string): boolean {
+    const key = `${bindingId}:${eventId}`;
+    if (seenEventKeys.has(key)) {
+      return false;
+    }
+    seenEventKeys.add(key);
+    if (seenEventKeys.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEventKeys.values().next().value;
+      if (oldest) seenEventKeys.delete(oldest);
+    }
+    return true;
+  }
 
   async function safeAudit(
     eventType:
@@ -336,8 +360,148 @@ export function createExternalChannelBridge(
     }
   }
 
+  async function processInboundMessage(input: {
+    binding: ExternalChannelBinding;
+    message: InboundExternalMessage;
+  }): Promise<WebhookHandleResult> {
+    const { binding, message: inbound } = input;
+
+    if (!binding.enabled) {
+      await safeAudit("external_channel.refused", binding.id, {
+        kind: binding.kind,
+        agentId: binding.agentId,
+        reason: "binding_disabled",
+      });
+      return {
+        status: 403,
+        body: { error: "External channel binding is disabled." },
+      };
+    }
+
+    if (!rememberEvent(binding.id, inbound.eventId)) {
+      return {
+        status: 200,
+        body: { ok: true, duplicate: true, eventId: inbound.eventId },
+      };
+    }
+
+    await safeAudit("external_channel.message_received", binding.id, {
+      kind: binding.kind,
+      agentId: binding.agentId,
+      externalChatId: inbound.externalChatId,
+      eventId: inbound.eventId,
+      rawEventName: inbound.rawEventName,
+      textLength: inbound.text.length,
+    });
+
+    // Mode 2B: Open to any team member messaging this channel, strictly scoped to the single
+    // administrator-designated Bot on the binding.
+    const agent = await deps.resolveAgent(binding.agentId);
+    if (agent?.type !== "remote_ag_ui") {
+      await safeAudit("external_channel.refused", binding.id, {
+        kind: binding.kind,
+        agentId: binding.agentId,
+        externalChatId: inbound.externalChatId,
+        reason: !agent ? "agent_not_found" : `agent_type_${agent.type}`,
+      });
+      return {
+        status: 403,
+        body: {
+          error:
+            "Configured Bot is unavailable or does not support external channels.",
+        },
+      };
+    }
+
+    if (!binding.credentialId) {
+      await safeAudit("external_channel.failed", binding.id, {
+        kind: binding.kind,
+        agentId: binding.agentId,
+        externalChatId: inbound.externalChatId,
+        reason: "missing_access_token_credential",
+      });
+      return {
+        status: 502,
+        body: { error: "Channel access token credential is not configured." },
+      };
+    }
+
+    const conversation = await deps.store.getConversation(
+      binding.id,
+      inbound.externalChatId,
+    );
+    const threadId = conversation?.threadId ?? mintThreadId();
+
+    try {
+      const reply = await deps.runAgentTurn({
+        agent,
+        threadId,
+        history: conversation?.messages ?? [],
+        userMessage: inbound.text,
+        channelName: binding.name,
+      });
+
+      const sent = await sendWithAutoRefresh({
+        bindingId: binding.id,
+        kind: binding.kind,
+        config: binding.config,
+        credentialId: binding.credentialId,
+        externalChatId: inbound.externalChatId,
+        text: reply.text,
+      });
+
+      await deps.store.saveConversationTurn({
+        bindingId: binding.id,
+        externalChatId: inbound.externalChatId,
+        externalUserName: inbound.externalUserName,
+        threadId,
+        userMessage: inbound.text,
+        assistantMessage: reply.text,
+      });
+
+      await safeAudit("external_channel.reply_sent", binding.id, {
+        kind: binding.kind,
+        agentId: binding.agentId,
+        externalChatId: inbound.externalChatId,
+        threadId,
+        replyLength: reply.text.length,
+        messageCount: sent.messageIds.length,
+        refreshedToken: sent.refreshedToken,
+      });
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          replied: true,
+          threadId,
+          messageIds: sent.messageIds,
+          refreshedToken: sent.refreshedToken,
+        },
+      };
+    } catch (error) {
+      await safeAudit("external_channel.failed", binding.id, {
+        kind: binding.kind,
+        agentId: binding.agentId,
+        externalChatId: inbound.externalChatId,
+        threadId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        status: 502,
+        body: {
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to process external channel message.",
+        },
+      };
+    }
+  }
+
   return {
     refreshToken: refreshBindingToken,
+    processInboundMessage,
 
     async sendTestMessage({ bindingId, externalChatId, text, actorUserId }) {
       const binding = await deps.store.getBinding(bindingId);
@@ -493,119 +657,10 @@ export function createExternalChannelBridge(
         };
       }
 
-      const inbound = parsed.message;
-      await safeAudit("external_channel.message_received", binding.id, {
-        kind: binding.kind,
-        agentId: binding.agentId,
-        externalChatId: inbound.externalChatId,
-        eventId: inbound.eventId,
-        rawEventName: inbound.rawEventName,
-        textLength: inbound.text.length,
+      return processInboundMessage({
+        binding,
+        message: parsed.message,
       });
-
-      // Mode 2B: Open to any team member messaging this channel, strictly scoped to the single
-      // administrator-designated Bot on the binding.
-      const agent = await deps.resolveAgent(binding.agentId);
-      if (agent?.type !== "remote_ag_ui") {
-        await safeAudit("external_channel.refused", binding.id, {
-          kind: binding.kind,
-          agentId: binding.agentId,
-          externalChatId: inbound.externalChatId,
-          reason: !agent ? "agent_not_found" : `agent_type_${agent.type}`,
-        });
-        return {
-          status: 403,
-          body: {
-            error:
-              "Configured Bot is unavailable or does not support external channels.",
-          },
-        };
-      }
-
-      if (!binding.credentialId) {
-        await safeAudit("external_channel.failed", binding.id, {
-          kind: binding.kind,
-          agentId: binding.agentId,
-          externalChatId: inbound.externalChatId,
-          reason: "missing_access_token_credential",
-        });
-        return {
-          status: 502,
-          body: { error: "Channel access token credential is not configured." },
-        };
-      }
-
-      const conversation = await deps.store.getConversation(
-        binding.id,
-        inbound.externalChatId,
-      );
-      const threadId = conversation?.threadId ?? mintThreadId();
-
-      try {
-        const reply = await deps.runAgentTurn({
-          agent,
-          threadId,
-          history: conversation?.messages ?? [],
-          userMessage: inbound.text,
-          channelName: binding.name,
-        });
-
-        const sent = await sendWithAutoRefresh({
-          bindingId: binding.id,
-          kind: binding.kind,
-          config: binding.config,
-          credentialId: binding.credentialId,
-          externalChatId: inbound.externalChatId,
-          text: reply.text,
-        });
-
-        await deps.store.saveConversationTurn({
-          bindingId: binding.id,
-          externalChatId: inbound.externalChatId,
-          externalUserName: inbound.externalUserName,
-          threadId,
-          userMessage: inbound.text,
-          assistantMessage: reply.text,
-        });
-
-        await safeAudit("external_channel.reply_sent", binding.id, {
-          kind: binding.kind,
-          agentId: binding.agentId,
-          externalChatId: inbound.externalChatId,
-          threadId,
-          replyLength: reply.text.length,
-          messageCount: sent.messageIds.length,
-          refreshedToken: sent.refreshedToken,
-        });
-
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            replied: true,
-            threadId,
-            messageIds: sent.messageIds,
-            refreshedToken: sent.refreshedToken,
-          },
-        };
-      } catch (error) {
-        await safeAudit("external_channel.failed", binding.id, {
-          kind: binding.kind,
-          agentId: binding.agentId,
-          externalChatId: inbound.externalChatId,
-          threadId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return {
-          status: 502,
-          body: {
-            error:
-              error instanceof Error
-                ? error.message
-                : "Failed to process external channel message.",
-          },
-        };
-      }
     },
   };
 }

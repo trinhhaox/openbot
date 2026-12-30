@@ -35,6 +35,13 @@ type ZaloBotApiResponse = {
   };
 };
 
+type ZaloBotGetUpdatesResponse = {
+  ok?: boolean;
+  error_code?: number;
+  description?: string;
+  result?: ZaloBotWebhookPayload | ZaloBotWebhookPayload[] | null;
+};
+
 function safeEqual(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
   const right = Buffer.from(b, "utf8");
@@ -62,6 +69,21 @@ export function createZaloBotAdapter(options?: {
     validateConfig(config: Record<string, unknown>): ConfigValidationResult {
       const apiBaseUrl =
         typeof config.apiBaseUrl === "string" ? config.apiBaseUrl.trim() : "";
+      const rawDeliveryMode =
+        typeof config.deliveryMode === "string"
+          ? config.deliveryMode.trim()
+          : "";
+
+      if (
+        rawDeliveryMode &&
+        rawDeliveryMode !== "webhook" &&
+        rawDeliveryMode !== "polling"
+      ) {
+        return {
+          ok: false,
+          error: 'deliveryMode must be either "webhook" or "polling".',
+        };
+      }
 
       if (apiBaseUrl) {
         try {
@@ -80,6 +102,7 @@ export function createZaloBotAdapter(options?: {
       return {
         ok: true,
         value: {
+          deliveryMode: rawDeliveryMode || "webhook",
           ...(apiBaseUrl ? { apiBaseUrl: apiBaseUrl.replace(/\/$/, "") } : {}),
         },
       };
@@ -217,6 +240,55 @@ export function createZaloBotAdapter(options?: {
       }
 
       return { messageIds };
+    },
+
+    async pollUpdates({ config, accessToken, timeoutSeconds = 25, signal }) {
+      const baseUrl =
+        typeof config.apiBaseUrl === "string" && config.apiBaseUrl.trim()
+          ? config.apiBaseUrl.trim().replace(/\/$/, "")
+          : DEFAULT_ZALO_BOT_API_BASE_URL;
+
+      const response = await fetchImpl(
+        `${baseUrl}/bot${encodeURIComponent(accessToken)}/getUpdates`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ timeout: String(timeoutSeconds) }),
+          signal,
+        },
+      );
+
+      const body = (await response
+        .json()
+        .catch(() => ({}))) as ZaloBotGetUpdatesResponse;
+
+      // Error 408 on Zalo Bot getUpdates indicates an ordinary long-poll timeout with no new events.
+      if (body.error_code === 408) {
+        return { messages: [] };
+      }
+
+      if (!response.ok || body.ok === false) {
+        throw new Error(
+          `Zalo Bot getUpdates failed (HTTP ${response.status}, error=${body.error_code ?? "unknown"}): ${body.description ?? "Unknown error"}`,
+        );
+      }
+
+      if (!body.result) {
+        return { messages: [] };
+      }
+
+      const rawEvents = Array.isArray(body.result)
+        ? body.result
+        : [body.result];
+      const messages = [];
+      for (const item of rawEvents) {
+        const parsed = this.parseInbound(JSON.stringify(item));
+        if (parsed.kind === "message") {
+          messages.push(parsed.message);
+        }
+      }
+
+      return { messages };
     },
   };
 }

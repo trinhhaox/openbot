@@ -17,6 +17,7 @@ import {
   createAgUiExternalRunner,
 } from "../src/external-channels/ag-ui-runner";
 import { createExternalChannelBridge } from "../src/external-channels/bridge";
+import { createExternalChannelPoller } from "../src/external-channels/poller";
 import type {
   ExternalChannelConversation,
   ExternalChannelStore,
@@ -829,5 +830,119 @@ describe("External channel bridge & routes", () => {
     const conv = await store.getConversation("zbot-team", "chat-99");
     expect(conv?.externalUserName).toBe("Minh");
     expect(conv?.messages[1]?.content).toBe("Bot tra loi: Bao cao KPI");
+  });
+
+  it("polls Zalo Bot getUpdates in LAN polling mode and deduplicates repeated events", async () => {
+    const store = createMemoryStore();
+    const audit = createMemoryAudit();
+    const vault = createMemoryVault({
+      "bot-token": "999:lan-bot-token",
+    });
+
+    let sentCount = 0;
+    let pollCalls = 0;
+    const zaloBot = createZaloBotAdapter({
+      fetch: (async (url) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith("/getUpdates")) {
+          pollCalls += 1;
+          if (pollCalls === 1 || pollCalls === 2) {
+            // Return the exact same message_id twice to verify deduplication.
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                result: {
+                  event_name: "message.text.received",
+                  message: {
+                    message_id: "poll-msg-1",
+                    text: "Kiem tra server noi bo",
+                    chat: { id: "lan-chat-1", chat_type: "PRIVATE" },
+                    from: { id: "lan-user-1", display_name: "Lan" },
+                  },
+                },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error_code: 408,
+              description: "Timeout",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        sentCount += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { message_id: `out-${sentCount}` },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    const adapters = createExternalChannelAdapterRegistry([zaloBot]);
+    await store.createBinding({
+      id: "zbot-lan",
+      kind: "zalo_bot",
+      name: "Zalo Bot LAN",
+      agentId: "assistant",
+      enabled: true,
+      credentialId: "bot-token",
+      webhookSecretCredentialId: null,
+      config: { deliveryMode: "polling" },
+      createdBy: "admin-1",
+    });
+
+    let botRuns = 0;
+    const bridge = createExternalChannelBridge({
+      store,
+      adapters,
+      auditStore: audit.store,
+      vault,
+      resolveAgent: async () => ({
+        id: "assistant",
+        name: "General Assistant",
+        type: "remote_ag_ui",
+        endpoint: "http://agent-bot:4200",
+        standingMessage: {
+          id: "standing-role:assistant",
+          role: "system",
+          content: "You are General Assistant.",
+        },
+      }),
+      runAgentTurn: async ({ userMessage }) => {
+        botRuns += 1;
+        return { text: `LAN OK: ${userMessage}` };
+      },
+      mintThreadId: () => "thread-lan-1",
+    });
+
+    const poller = createExternalChannelPoller({
+      store,
+      adapters,
+      bridge,
+      vault,
+      timeoutSeconds: 5,
+    });
+
+    const first = await poller.pollOnce();
+    expect(first).toEqual({ polledBindings: 1, processedMessages: 1 });
+    expect(botRuns).toBe(1);
+    expect(sentCount).toBe(1);
+
+    // Second poll returns the same eventId -> must be deduplicated, no second bot run or reply.
+    const second = await poller.pollOnce();
+    expect(second).toEqual({ polledBindings: 1, processedMessages: 1 });
+    expect(botRuns).toBe(1);
+    expect(sentCount).toBe(1);
+
+    // Third poll returns Zalo 408 timeout -> cleanly yields 0 messages without throwing.
+    const third = await poller.pollOnce();
+    expect(third).toEqual({ polledBindings: 1, processedMessages: 0 });
   });
 });

@@ -39,6 +39,7 @@ import { createDatabase } from "./db/client";
 import { createExternalChannelAdapterRegistry } from "./external-channels/adapter";
 import { createAgUiExternalRunner } from "./external-channels/ag-ui-runner";
 import { createExternalChannelBridge } from "./external-channels/bridge";
+import { createExternalChannelPoller } from "./external-channels/poller";
 import { createExternalChannelStore } from "./external-channels/store";
 import { createZaloBotAdapter } from "./external-channels/zalo-bot";
 import { createZaloOaAdapter } from "./external-channels/zalo-oa";
@@ -307,6 +308,13 @@ const externalChannelBridge = createExternalChannelBridge({
   runAgentTurn: createAgUiExternalRunner(),
   mintThreadId: () => threadIdentity.mint(),
 });
+const externalChannelPoller = createExternalChannelPoller({
+  store: externalChannelStore,
+  adapters: externalChannelAdapters,
+  bridge: externalChannelBridge,
+  vault: agentVault,
+});
+externalChannelPoller.start();
 
 const app = createApp(
   config,
@@ -520,6 +528,7 @@ if (config.devNoAuth) {
 // way out, so a watch-mode restart does not leave one behind on every reload.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    externalChannelPoller.stop();
     void channelActivityListener.stop().finally(() => process.exit(0));
   });
 }
