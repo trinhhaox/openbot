@@ -5,6 +5,7 @@ import {
   IconKey,
   IconLayoutGrid,
   IconListDetails,
+  IconMessageCircle,
   IconPlugConnected,
   IconPuzzle,
   IconShieldCheck,
@@ -48,6 +49,11 @@ const GROUPS: {
         title: "Connectors",
         icon: IconPlugConnected,
         linkOptions: { to: "/admin/connectors" },
+      },
+      {
+        title: "External channels",
+        icon: IconMessageCircle,
+        linkOptions: { to: "/admin/external-channels" },
       },
       {
         title: "Credentials",

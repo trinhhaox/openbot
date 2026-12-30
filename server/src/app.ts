@@ -26,6 +26,13 @@ import { createComputerRoutes } from "./computer/routes";
 import type { DeploymentConfig } from "./config";
 import type { ConnectorAdminService } from "./connectors";
 import type { CredentialAdminService, CredentialInput } from "./credentials";
+import type { ExternalChannelAdapterRegistry } from "./external-channels/adapter";
+import type { ExternalChannelBridge } from "./external-channels/bridge";
+import {
+  createExternalChannelAdminRoutes,
+  createExternalChannelWebhookRoutes,
+} from "./external-channels/routes";
+import type { ExternalChannelStore } from "./external-channels/store";
 import { createPluginRoutes } from "./plugins/routes";
 import type { PluginStore } from "./plugins/store";
 import type { PackageStatusReader } from "./tenant-package";
@@ -95,6 +102,15 @@ export function createApp(
    * says nothing about which deployment the conversation belongs to.
    */
   threadIdentity?: ThreadIdentity,
+  /**
+   * External messaging channel bridges (e.g. Zalo OA). Absent leaves external webhook and admin
+   * binding routes unmounted.
+   */
+  externalChannels?: {
+    store: ExternalChannelStore;
+    adapters: ExternalChannelAdapterRegistry;
+    bridge: ExternalChannelBridge;
+  },
 ) {
   const app = new Hono<{ Variables: AppVariables }>();
 
@@ -355,6 +371,22 @@ export function createApp(
     app.route("/api/threads", createThreadRoutes(threadIdentity, requireUser));
   }
 
+  if (externalChannels) {
+    app.route(
+      "/api/admin/external-channels",
+      createExternalChannelAdminRoutes({
+        store: externalChannels.store,
+        adapters: externalChannels.adapters,
+        requireUser,
+        auditStore,
+      }),
+    );
+    app.route(
+      "/api/webhooks",
+      createExternalChannelWebhookRoutes(externalChannels.bridge),
+    );
+  }
+
   return app;
 }
 
@@ -391,7 +423,8 @@ function credentialInput(
   if (
     (body.kind !== "model" &&
       body.kind !== "connector" &&
-      body.kind !== "mcp") ||
+      body.kind !== "mcp" &&
+      body.kind !== "channel") ||
     typeof body.provider !== "string" ||
     typeof body.keyId !== "string" ||
     typeof body.plaintext !== "string" ||

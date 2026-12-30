@@ -12,8 +12,8 @@ import {
   startChannelActivityListener,
 } from "./channels/events";
 import { createChannelStore } from "./channels/routes";
-import { createThreadIdentity } from "./channels/thread-identity";
 import { websocket as channelSocket } from "./channels/socket";
+import { createThreadIdentity } from "./channels/thread-identity";
 import { createSandboxedStore } from "./components/sandboxed";
 import { createComponentStore } from "./components/store";
 import { createComputerClient } from "./computer/client";
@@ -36,6 +36,11 @@ import {
   resolveModelApiKey,
 } from "./credentials";
 import { createDatabase } from "./db/client";
+import { createExternalChannelAdapterRegistry } from "./external-channels/adapter";
+import { createAgUiExternalRunner } from "./external-channels/ag-ui-runner";
+import { createExternalChannelBridge } from "./external-channels/bridge";
+import { createExternalChannelStore } from "./external-channels/store";
+import { createZaloOaAdapter } from "./external-channels/zalo-oa";
 import { createPluginStore } from "./plugins/store";
 import {
   createPackageStatusReader,
@@ -281,6 +286,26 @@ process.on("unhandledRejection", (reason) => {
   );
 });
 
+const externalChannelAdapters = createExternalChannelAdapterRegistry([
+  createZaloOaAdapter(),
+]);
+const externalChannelStore = createExternalChannelStore(database);
+const externalChannelBridge = createExternalChannelBridge({
+  store: externalChannelStore,
+  adapters: externalChannelAdapters,
+  auditStore: bootAuditStore,
+  vault: agentVault,
+  resolveAgent: async (agentId) => {
+    const allAgents = await loadAgentsForActor({
+      id: "external-channel",
+      role: "admin",
+    });
+    return allAgents.find((agent) => agent.id === agentId) ?? null;
+  },
+  runAgentTurn: createAgUiExternalRunner(),
+  mintThreadId: () => threadIdentity.mint(),
+});
+
 const app = createApp(
   config,
   auth,
@@ -347,6 +372,11 @@ const app = createApp(
   sandboxedStore,
   // How a thread that has no channel is named, so the direct Bot chat is in the same namespace.
   threadIdentity,
+  {
+    store: externalChannelStore,
+    adapters: externalChannelAdapters,
+    bridge: externalChannelBridge,
+  },
 );
 
 /**

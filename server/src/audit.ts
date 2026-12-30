@@ -141,6 +141,15 @@ export const auditEventTypes = [
   "component.function_called",
   "component.function_refused",
   "component.function_failed",
+  // External messaging channels (Zalo OA and future adapters): configuration changes, inbound
+  // deliveries, outbound replies, fail-closed refusals, and delivery failures.
+  "external_channel.created",
+  "external_channel.updated",
+  "external_channel.deleted",
+  "external_channel.message_received",
+  "external_channel.reply_sent",
+  "external_channel.refused",
+  "external_channel.failed",
 ] as const;
 
 export type AuditEventType = (typeof auditEventTypes)[number];

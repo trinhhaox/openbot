@@ -1,0 +1,376 @@
+import {
+  IconCopy,
+  IconMessageCircle,
+  IconPlus,
+  IconTrash,
+} from "@tabler/icons-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createFileRoute } from "@tanstack/react-router";
+import { useState } from "react";
+import {
+  PageEmpty,
+  PageRows,
+  PageSection,
+  PageShell,
+} from "@/components/layout/page-shell";
+import { StaggerItem } from "@/components/layout/stagger";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { agentListQueryOptions } from "@/lib/agents/queries";
+import { credentialListQueryOptions } from "@/lib/credentials/queries";
+import {
+  createExternalChannelMutationOptions,
+  deleteExternalChannelMutationOptions,
+  externalChannelListQueryOptions,
+  updateExternalChannelMutationOptions,
+} from "@/lib/external-channels/queries";
+
+export const Route = createFileRoute("/_authed/admin/external-channels")({
+  component: ExternalChannelsPage,
+});
+
+function ExternalChannelsPage() {
+  const queryClient = useQueryClient();
+  const [adding, setAdding] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [name, setName] = useState("");
+  const [agentId, setAgentId] = useState("");
+  const [appId, setAppId] = useState("");
+  const [oaId, setOaId] = useState("");
+  const [credentialId, setCredentialId] = useState("");
+  const [webhookSecretCredentialId, setWebhookSecretCredentialId] =
+    useState("");
+
+  const bindings = useQuery(externalChannelListQueryOptions());
+  const agents = useQuery(agentListQueryOptions());
+  const credentials = useQuery(credentialListQueryOptions());
+
+  const createBinding = useMutation(
+    createExternalChannelMutationOptions(queryClient),
+  );
+  const updateBinding = useMutation(
+    updateExternalChannelMutationOptions(queryClient),
+  );
+  const deleteBinding = useMutation(
+    deleteExternalChannelMutationOptions(queryClient),
+  );
+
+  const activeCredentials = (credentials.data ?? []).filter(
+    (item) => !item.revokedAt,
+  );
+  const agentNameById = new Map(
+    (agents.data ?? []).map((agent) => [agent.id, agent.name]),
+  );
+
+  const resetForm = () => {
+    setName("");
+    setAgentId("");
+    setAppId("");
+    setOaId("");
+    setCredentialId("");
+    setWebhookSecretCredentialId("");
+    setFormError(null);
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+
+    if (!name.trim() || !agentId || !appId.trim()) {
+      setFormError("Channel name, assigned Bot, and Zalo App ID are required.");
+      return;
+    }
+
+    try {
+      await createBinding.mutateAsync({
+        kind: "zalo_oa",
+        name: name.trim(),
+        agentId,
+        enabled: true,
+        credentialId: credentialId || null,
+        webhookSecretCredentialId: webhookSecretCredentialId || null,
+        config: {
+          appId: appId.trim(),
+          ...(oaId.trim() ? { oaId: oaId.trim() } : {}),
+        },
+      });
+      resetForm();
+      setAdding(false);
+    } catch (error) {
+      setFormError(
+        error instanceof Error
+          ? error.message
+          : "Could not create external channel.",
+      );
+    }
+  };
+
+  const webhookUrlFor = (bindingId: string) => {
+    if (typeof window === "undefined") {
+      return `/api/webhooks/zalo/${bindingId}`;
+    }
+    return `${window.location.origin}/api/webhooks/zalo/${bindingId}`;
+  };
+
+  return (
+    <PageShell
+      action={
+        <Button onClick={() => setAdding(true)} size="sm" variant="ghost">
+          <IconPlus />
+          Add Zalo OA
+        </Button>
+      }
+      description="Connect external messaging channels (starting with Zalo OA) to a designated Bot for your team."
+      title="External channels"
+    >
+      <Dialog
+        onOpenChange={(open) => {
+          setAdding(open);
+          if (!open) resetForm();
+        }}
+        open={adding}
+      >
+        <DialogContent>
+          <form onSubmit={handleSubmit}>
+            <DialogHeader>
+              <DialogTitle>Connect Zalo OA</DialogTitle>
+              <DialogDescription>
+                Messages from Zalo are verified with HMAC-SHA256 and routed only
+                to the Bot selected below. Store your OA access token and OA
+                secret key in Credentials first.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogBody className="mt-4">
+              <FieldGroup className="space-y-4">
+                <Field>
+                  <FieldLabel htmlFor="channel-name">Channel name</FieldLabel>
+                  <Input
+                    id="channel-name"
+                    onChange={(event) => setName(event.target.value)}
+                    placeholder="Internal Team Zalo OA"
+                    value={name}
+                  />
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="channel-agent">Assigned Bot</FieldLabel>
+                  <Select
+                    onValueChange={(value) => setAgentId(value ?? "")}
+                    value={agentId}
+                  >
+                    <SelectTrigger id="channel-agent">
+                      <SelectValue placeholder="Select a Bot" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {(agents.data ?? []).map((agent) => (
+                          <SelectItem key={agent.id} value={agent.id}>
+                            {agent.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="zalo-app-id">Zalo App ID</FieldLabel>
+                    <Input
+                      id="zalo-app-id"
+                      onChange={(event) => setAppId(event.target.value)}
+                      placeholder="1234567890123456789"
+                      value={appId}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="zalo-oa-id">
+                      Zalo OA ID (optional)
+                    </FieldLabel>
+                    <Input
+                      id="zalo-oa-id"
+                      onChange={(event) => setOaId(event.target.value)}
+                      placeholder="3972600953931944918"
+                      value={oaId}
+                    />
+                  </Field>
+                </div>
+
+                <Field>
+                  <FieldLabel htmlFor="zalo-token-cred">
+                    OA Access Token credential
+                  </FieldLabel>
+                  <Select
+                    onValueChange={(value) => setCredentialId(value ?? "")}
+                    value={credentialId}
+                  >
+                    <SelectTrigger id="zalo-token-cred">
+                      <SelectValue placeholder="Select encrypted credential" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {activeCredentials.map((cred) => (
+                          <SelectItem key={cred.id} value={cred.id}>
+                            {cred.provider} / {cred.keyId} ({cred.kind})
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="zalo-secret-cred">
+                    OA Webhook Secret credential
+                  </FieldLabel>
+                  <Select
+                    onValueChange={(value) =>
+                      setWebhookSecretCredentialId(value ?? "")
+                    }
+                    value={webhookSecretCredentialId}
+                  >
+                    <SelectTrigger id="zalo-secret-cred">
+                      <SelectValue placeholder="Select encrypted credential" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {activeCredentials.map((cred) => (
+                          <SelectItem key={cred.id} value={cred.id}>
+                            {cred.provider} / {cred.keyId} ({cred.kind})
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                {formError ? (
+                  <p className="text-destructive text-sm" role="alert">
+                    {formError}
+                  </p>
+                ) : null}
+              </FieldGroup>
+            </DialogBody>
+            <DialogFooter className="mt-6">
+              <Button
+                onClick={() => setAdding(false)}
+                type="button"
+                variant="outline"
+              >
+                Cancel
+              </Button>
+              <Button disabled={createBinding.isPending} type="submit">
+                {createBinding.isPending ? "Saving…" : "Save channel"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <PageSection title="Configured channels">
+        {bindings.isPending ? (
+          <PageEmpty>Loading external channels…</PageEmpty>
+        ) : bindings.error ? (
+          <p className="mt-4 text-destructive text-sm" role="alert">
+            Could not load external channels.
+          </p>
+        ) : (bindings.data?.length ?? 0) === 0 ? (
+          <PageEmpty>
+            No external channels yet. Add a Zalo OA binding to let your team
+            chat with a designated Bot from Zalo.
+          </PageEmpty>
+        ) : (
+          <PageRows>
+            {bindings.data?.map((binding, index) => {
+              const webhookUrl = webhookUrlFor(binding.id);
+              return (
+                <StaggerItem index={index} key={binding.id}>
+                  <Item size="sm">
+                    <ItemMedia variant="icon">
+                      <IconMessageCircle />
+                    </ItemMedia>
+                    <ItemContent>
+                      <ItemTitle>{binding.name}</ItemTitle>
+                      <ItemDescription>
+                        Zalo OA · Bot:{" "}
+                        {agentNameById.get(binding.agentId) ?? binding.agentId}{" "}
+                        · App ID: {String(binding.config.appId ?? "—")} ·{" "}
+                        {binding.enabled ? "Active" : "Disabled"}
+                      </ItemDescription>
+                      <p className="mt-1 font-mono text-muted-foreground text-xs">
+                        Webhook: {webhookUrl}
+                      </p>
+                    </ItemContent>
+                    <ItemActions className="flex items-center gap-2">
+                      <Button
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(webhookUrl);
+                          setCopiedId(binding.id);
+                          setTimeout(() => setCopiedId(null), 2000);
+                        }}
+                        size="sm"
+                        variant="outline"
+                      >
+                        <IconCopy className="h-3.5 w-3.5" />
+                        {copiedId === binding.id ? "Copied" : "Copy webhook"}
+                      </Button>
+                      <Switch
+                        aria-label={`Toggle ${binding.name}`}
+                        checked={binding.enabled}
+                        onCheckedChange={(checked) =>
+                          updateBinding.mutate({
+                            id: binding.id,
+                            patch: { enabled: checked },
+                          })
+                        }
+                      />
+                      <Button
+                        aria-label={`Delete ${binding.name}`}
+                        onClick={() => deleteBinding.mutate(binding.id)}
+                        size="sm"
+                        variant="ghost"
+                      >
+                        <IconTrash className="h-4 w-4 text-destructive" />
+                      </Button>
+                    </ItemActions>
+                  </Item>
+                  {index !== (bindings.data?.length ?? 0) - 1 && <Separator />}
+                </StaggerItem>
+              );
+            })}
+          </PageRows>
+        )}
+      </PageSection>
+    </PageShell>
+  );
+}

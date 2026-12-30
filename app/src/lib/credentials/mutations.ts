@@ -2,7 +2,7 @@ import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 import { credentialKeys } from "./queries";
 
 export type CredentialInput = {
-  kind: "model" | "connector";
+  kind: "model" | "connector" | "channel";
   provider: string;
   keyId: string;
   metadata: Record<string, unknown>;

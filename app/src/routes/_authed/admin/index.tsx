@@ -5,6 +5,7 @@ import {
   IconKey,
   IconLayoutGrid,
   IconListDetails,
+  IconMessageCircle,
   IconPlugConnected,
   IconPuzzle,
   IconShieldCheck,
@@ -59,6 +60,13 @@ const SECTIONS: {
         description: "The services Bots can read from, and who connected them.",
         icon: IconPlugConnected,
         linkOptions: { to: "/admin/connectors" },
+      },
+      {
+        title: "External channels",
+        description:
+          "Messaging channels like Zalo OA wired to a designated Bot.",
+        icon: IconMessageCircle,
+        linkOptions: { to: "/admin/external-channels" },
       },
       {
         title: "Credentials",

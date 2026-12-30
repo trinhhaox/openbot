@@ -2,7 +2,7 @@ import { queryOptions } from "@tanstack/react-query";
 
 export type CredentialStatus = {
   id: string;
-  kind: "model" | "connector";
+  kind: "model" | "connector" | "agent" | "mcp" | "channel";
   provider: string;
   keyId: string;
   metadata: Record<string, unknown>;

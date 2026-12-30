@@ -31,6 +31,8 @@ export const credentialKind = pgEnum("credential_kind", [
   // A token for an MCP server. Same vault and same revocation as everything else, so the server row
   // holds a pointer and never the secret.
   "mcp",
+  // Credentials for external messaging channels (e.g. Zalo OA access token and webhook secret).
+  "channel",
 ]);
 export const connectorType = pgEnum("connector_type", [
   "google_drive",

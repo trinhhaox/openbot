@@ -21,20 +21,19 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  Item,
-  ItemActions,
-  ItemContent,
-  ItemDescription,
-  ItemTitle,
-} from "@/components/ui/item";
-import { Separator } from "@/components/ui/separator";
-import {
   Field,
   FieldError,
   FieldGroup,
   FieldLabel,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemTitle,
+} from "@/components/ui/item";
 import {
   Select,
   SelectContent,
@@ -43,6 +42,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Separator } from "@/components/ui/separator";
 import {
   type CredentialFormValues,
   credentialFormSchema,
@@ -125,7 +125,9 @@ function CredentialsPage() {
                         <FieldLabel htmlFor={field.name}>Type</FieldLabel>
                         <Select
                           onValueChange={(value) =>
-                            field.handleChange(value as "model" | "connector")
+                            field.handleChange(
+                              value as "model" | "connector" | "channel",
+                            )
                           }
                           value={field.state.value}
                         >
@@ -140,6 +142,9 @@ function CredentialsPage() {
                               <SelectItem value="model">Model</SelectItem>
                               <SelectItem value="connector">
                                 Connector
+                              </SelectItem>
+                              <SelectItem value="channel">
+                                External Channel
                               </SelectItem>
                             </SelectGroup>
                           </SelectContent>

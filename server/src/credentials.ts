@@ -12,7 +12,12 @@ type CredentialEnvelope = {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export type CredentialKind = "model" | "connector" | "agent" | "mcp";
+export type CredentialKind =
+  | "model"
+  | "connector"
+  | "agent"
+  | "mcp"
+  | "channel";
 
 export type CredentialStatus = {
   id: string;
