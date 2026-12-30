@@ -7,12 +7,24 @@ import type {
 } from "./adapter";
 
 const DEFAULT_ZALO_OA_API_BASE_URL = "https://openapi.zalo.me";
+const DEFAULT_ZALO_OAUTH_BASE_URL = "https://oauth.zaloapp.com";
 const ZALO_MAX_TEXT_LENGTH = 1900;
+const ZALO_TOKEN_EXPIRED_ERROR_CODE = -216;
+
+export class ZaloTokenExpiredError extends Error {
+  readonly code = ZALO_TOKEN_EXPIRED_ERROR_CODE;
+  constructor(message: string) {
+    super(message);
+    this.name = "ZaloTokenExpiredError";
+  }
+}
 
 export type ZaloOaConfig = {
   appId: string;
   oaId?: string;
   apiBaseUrl?: string;
+  oauthBaseUrl?: string;
+  refreshTokenCredentialId?: string;
 };
 
 type ZaloWebhookPayload = {
@@ -110,18 +122,30 @@ export function createZaloOaAdapter(options?: {
       const oaId = typeof config.oaId === "string" ? config.oaId.trim() : "";
       const apiBaseUrl =
         typeof config.apiBaseUrl === "string" ? config.apiBaseUrl.trim() : "";
+      const oauthBaseUrl =
+        typeof config.oauthBaseUrl === "string"
+          ? config.oauthBaseUrl.trim()
+          : "";
+      const refreshTokenCredentialId =
+        typeof config.refreshTokenCredentialId === "string"
+          ? config.refreshTokenCredentialId.trim()
+          : "";
 
-      if (apiBaseUrl) {
+      for (const [label, candidate] of [
+        ["apiBaseUrl", apiBaseUrl],
+        ["oauthBaseUrl", oauthBaseUrl],
+      ] as const) {
+        if (!candidate) continue;
         try {
-          const parsed = new URL(apiBaseUrl);
+          const parsed = new URL(candidate);
           if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
             return {
               ok: false,
-              error: "apiBaseUrl must use http or https protocol.",
+              error: `${label} must use http or https protocol.`,
             };
           }
         } catch {
-          return { ok: false, error: "apiBaseUrl must be a valid URL." };
+          return { ok: false, error: `${label} must be a valid URL.` };
         }
       }
 
@@ -131,6 +155,10 @@ export function createZaloOaAdapter(options?: {
           appId,
           ...(oaId ? { oaId } : {}),
           ...(apiBaseUrl ? { apiBaseUrl: apiBaseUrl.replace(/\/$/, "") } : {}),
+          ...(oauthBaseUrl
+            ? { oauthBaseUrl: oauthBaseUrl.replace(/\/$/, "") }
+            : {}),
+          ...(refreshTokenCredentialId ? { refreshTokenCredentialId } : {}),
         },
       };
     },
@@ -284,6 +312,11 @@ export function createZaloOaAdapter(options?: {
         const body = (await response
           .json()
           .catch(() => ({}))) as ZaloApiResponse;
+        if (body.error === ZALO_TOKEN_EXPIRED_ERROR_CODE) {
+          throw new ZaloTokenExpiredError(
+            `Zalo OA access token expired or invalid (error=${body.error}): ${body.message ?? "Access token invalid"}`,
+          );
+        }
         if (
           !response.ok ||
           (typeof body.error === "number" && body.error !== 0)
@@ -299,6 +332,61 @@ export function createZaloOaAdapter(options?: {
       }
 
       return { messageIds };
+    },
+
+    isTokenExpiredError(error: unknown): boolean {
+      return error instanceof ZaloTokenExpiredError;
+    },
+
+    async refreshAccessToken({ config, refreshToken, appSecret }) {
+      const appId = typeof config.appId === "string" ? config.appId.trim() : "";
+      if (!appId) {
+        throw new Error("Zalo OA binding is missing appId for token refresh.");
+      }
+
+      const oauthBaseUrl =
+        typeof config.oauthBaseUrl === "string" && config.oauthBaseUrl.trim()
+          ? config.oauthBaseUrl.trim().replace(/\/$/, "")
+          : DEFAULT_ZALO_OAUTH_BASE_URL;
+
+      const form = new URLSearchParams({
+        refresh_token: refreshToken,
+        app_id: appId,
+        grant_type: "refresh_token",
+      });
+
+      const response = await fetchImpl(`${oauthBaseUrl}/v4/oa/access_token`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          secret_key: appSecret,
+        },
+        body: form.toString(),
+      });
+
+      const body = (await response.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: string | number;
+        error?: number;
+        error_name?: string;
+        error_description?: string;
+      };
+
+      if (!response.ok || !body.access_token) {
+        throw new Error(
+          `Zalo OA token refresh failed (HTTP ${response.status}, error=${body.error ?? body.error_name ?? "unknown"}): ${body.error_description ?? "No access_token returned"}`,
+        );
+      }
+
+      const parsedExpires = Number(body.expires_in);
+      return {
+        accessToken: body.access_token,
+        ...(body.refresh_token ? { refreshToken: body.refresh_token } : {}),
+        ...(Number.isFinite(parsedExpires)
+          ? { expiresInSeconds: parsedExpires }
+          : {}),
+      };
     },
   };
 }

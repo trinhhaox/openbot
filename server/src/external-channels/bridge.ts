@@ -2,7 +2,9 @@ import { type AuditStore, recordAuditEvent } from "../audit";
 import type { RegisteredAgent } from "../copilot";
 import {
   type CredentialSecretReader,
+  type CredentialStore,
   decryptCredentialForUse,
+  rotateCredential,
 } from "../credentials";
 import type { ExternalChannelAdapterRegistry } from "./adapter";
 import type { ExternalAgentRunner } from "./ag-ui-runner";
@@ -14,6 +16,7 @@ export type ExternalChannelBridgeDeps = {
   auditStore: AuditStore;
   vault: {
     reader: CredentialSecretReader;
+    store?: CredentialStore;
     encryptionKey: string;
   };
   /**
@@ -30,6 +33,19 @@ export type WebhookHandleResult =
   | { status: 200; body: Record<string, unknown> }
   | { status: 400 | 401 | 403 | 404 | 502; body: { error: string } };
 
+export type TokenRefreshResult =
+  | {
+      ok: true;
+      credentialId: string;
+      refreshTokenCredentialId?: string;
+      expiresInSeconds?: number;
+    }
+  | { ok: false; status: 400 | 404 | 502; error: string };
+
+export type TestMessageResult =
+  | { ok: true; messageIds: string[]; refreshedToken: boolean }
+  | { ok: false; status: 400 | 404 | 502; error: string };
+
 export type ExternalChannelBridge = {
   handleWebhook(input: {
     kind: string;
@@ -37,6 +53,16 @@ export type ExternalChannelBridge = {
     headers: Headers;
     rawBody: string;
   }): Promise<WebhookHandleResult>;
+  refreshToken(
+    bindingId: string,
+    actorUserId?: string,
+  ): Promise<TokenRefreshResult>;
+  sendTestMessage(input: {
+    bindingId: string;
+    externalChatId: string;
+    text: string;
+    actorUserId?: string;
+  }): Promise<TestMessageResult>;
 };
 
 export function createExternalChannelBridge(
@@ -50,15 +76,19 @@ export function createExternalChannelBridge(
       | "external_channel.message_received"
       | "external_channel.reply_sent"
       | "external_channel.refused"
-      | "external_channel.failed",
+      | "external_channel.failed"
+      | "external_channel.token_refreshed"
+      | "external_channel.test_sent",
     bindingId: string,
     payload: Record<string, unknown>,
+    actorUserId?: string,
   ) {
     try {
       await recordAuditEvent(deps.auditStore, {
         eventType,
         targetType: "external_channel",
         targetId: bindingId,
+        ...(actorUserId ? { actorUserId } : {}),
         payload,
       });
     } catch {
@@ -66,7 +96,321 @@ export function createExternalChannelBridge(
     }
   }
 
+  async function refreshBindingToken(
+    bindingId: string,
+    actorUserId?: string,
+  ): Promise<TokenRefreshResult> {
+    const binding = await deps.store.getBinding(bindingId);
+    if (!binding) {
+      return {
+        ok: false,
+        status: 404,
+        error: "External channel binding not found.",
+      };
+    }
+
+    const adapter = deps.adapters.get(binding.kind);
+    if (!adapter?.refreshAccessToken) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Channel adapter "${binding.kind}" does not support token refresh.`,
+      };
+    }
+
+    if (!deps.vault.store) {
+      return {
+        ok: false,
+        status: 502,
+        error: "Credential vault writer is not configured.",
+      };
+    }
+
+    const refreshCredId =
+      typeof binding.config.refreshTokenCredentialId === "string"
+        ? binding.config.refreshTokenCredentialId.trim()
+        : "";
+    if (!refreshCredId) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          "Binding does not have refreshTokenCredentialId configured in config.",
+      };
+    }
+    if (!binding.webhookSecretCredentialId) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          "Binding does not have webhookSecretCredentialId (app secret) configured.",
+      };
+    }
+
+    let refreshToken: string;
+    let appSecret: string;
+    try {
+      refreshToken = await decryptCredentialForUse(
+        deps.vault.encryptionKey,
+        deps.vault.reader,
+        refreshCredId,
+      );
+      appSecret = await decryptCredentialForUse(
+        deps.vault.encryptionKey,
+        deps.vault.reader,
+        binding.webhookSecretCredentialId,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        status: 502,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Could not read refresh credentials from vault.",
+      };
+    }
+
+    try {
+      const refreshed = await adapter.refreshAccessToken({
+        config: binding.config,
+        refreshToken,
+        appSecret,
+      });
+
+      const vaultService = {
+        encryptionKey: deps.vault.encryptionKey,
+        store: deps.vault.store,
+        auditStore: deps.auditStore,
+      };
+
+      let newAccessCredId: string;
+      if (binding.credentialId) {
+        const rotated = await rotateCredential(vaultService, {
+          previousCredentialId: binding.credentialId,
+          kind: "channel",
+          provider: binding.kind,
+          keyId: `${binding.id}:access-token`,
+          metadata: { bindingId: binding.id, rotatedBy: "auto-refresh" },
+          plaintext: refreshed.accessToken,
+          actorUserId,
+        });
+        newAccessCredId = rotated.id;
+      } else {
+        const created = await deps.vault.store.create({
+          kind: "channel",
+          provider: binding.kind,
+          keyId: `${binding.id}:access-token`,
+          metadata: { bindingId: binding.id },
+          encryptedValue: refreshed.accessToken,
+        });
+        newAccessCredId = created.id;
+      }
+
+      let newRefreshCredId = refreshCredId;
+      if (refreshed.refreshToken) {
+        const rotatedRefresh = await rotateCredential(vaultService, {
+          previousCredentialId: refreshCredId,
+          kind: "channel",
+          provider: binding.kind,
+          keyId: `${binding.id}:refresh-token`,
+          metadata: { bindingId: binding.id, rotatedBy: "auto-refresh" },
+          plaintext: refreshed.refreshToken,
+          actorUserId,
+        });
+        newRefreshCredId = rotatedRefresh.id;
+      }
+
+      await deps.store.updateBinding(binding.id, {
+        credentialId: newAccessCredId,
+        config: {
+          ...binding.config,
+          refreshTokenCredentialId: newRefreshCredId,
+        },
+      });
+
+      await safeAudit(
+        "external_channel.token_refreshed",
+        binding.id,
+        {
+          kind: binding.kind,
+          rotatedRefreshToken: Boolean(refreshed.refreshToken),
+          ...(refreshed.expiresInSeconds !== undefined
+            ? { expiresInSeconds: refreshed.expiresInSeconds }
+            : {}),
+        },
+        actorUserId,
+      );
+
+      return {
+        ok: true,
+        credentialId: newAccessCredId,
+        refreshTokenCredentialId: newRefreshCredId,
+        ...(refreshed.expiresInSeconds !== undefined
+          ? { expiresInSeconds: refreshed.expiresInSeconds }
+          : {}),
+      };
+    } catch (error) {
+      await safeAudit(
+        "external_channel.failed",
+        binding.id,
+        {
+          kind: binding.kind,
+          reason: "token_refresh_failed",
+          error: error instanceof Error ? error.message : String(error),
+        },
+        actorUserId,
+      );
+      return {
+        ok: false,
+        status: 502,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Failed to refresh channel access token.",
+      };
+    }
+  }
+
+  async function sendWithAutoRefresh(input: {
+    bindingId: string;
+    kind: string;
+    config: Record<string, unknown>;
+    credentialId: string;
+    externalChatId: string;
+    text: string;
+    actorUserId?: string;
+  }): Promise<{ messageIds: string[]; refreshedToken: boolean }> {
+    const adapter = deps.adapters.get(input.kind);
+    if (!adapter) {
+      throw new Error(`Unknown external channel adapter: ${input.kind}`);
+    }
+
+    const accessToken = await decryptCredentialForUse(
+      deps.vault.encryptionKey,
+      deps.vault.reader,
+      input.credentialId,
+    );
+
+    try {
+      const sent = await adapter.sendReply({
+        externalChatId: input.externalChatId,
+        text: input.text,
+        config: input.config,
+        accessToken,
+      });
+      return { messageIds: sent.messageIds, refreshedToken: false };
+    } catch (error) {
+      const canAutoRefresh =
+        Boolean(adapter.isTokenExpiredError?.(error)) &&
+        Boolean(adapter.refreshAccessToken) &&
+        typeof input.config.refreshTokenCredentialId === "string" &&
+        input.config.refreshTokenCredentialId.trim().length > 0;
+
+      if (!canAutoRefresh) {
+        throw error;
+      }
+
+      const refreshed = await refreshBindingToken(
+        input.bindingId,
+        input.actorUserId,
+      );
+      if (!refreshed.ok) {
+        throw new Error(
+          `Access token expired and auto-refresh failed: ${refreshed.error}`,
+        );
+      }
+
+      const updatedToken = await decryptCredentialForUse(
+        deps.vault.encryptionKey,
+        deps.vault.reader,
+        refreshed.credentialId,
+      );
+      const retried = await adapter.sendReply({
+        externalChatId: input.externalChatId,
+        text: input.text,
+        config: input.config,
+        accessToken: updatedToken,
+      });
+      return { messageIds: retried.messageIds, refreshedToken: true };
+    }
+  }
+
   return {
+    refreshToken: refreshBindingToken,
+
+    async sendTestMessage({ bindingId, externalChatId, text, actorUserId }) {
+      const binding = await deps.store.getBinding(bindingId);
+      if (!binding) {
+        return {
+          ok: false,
+          status: 404,
+          error: "External channel binding not found.",
+        };
+      }
+      if (!binding.credentialId) {
+        return {
+          ok: false,
+          status: 400,
+          error: "Channel access token credential is not configured.",
+        };
+      }
+      if (!externalChatId.trim() || !text.trim()) {
+        return {
+          ok: false,
+          status: 400,
+          error: "externalChatId and text are required.",
+        };
+      }
+
+      try {
+        const sent = await sendWithAutoRefresh({
+          bindingId: binding.id,
+          kind: binding.kind,
+          config: binding.config,
+          credentialId: binding.credentialId,
+          externalChatId: externalChatId.trim(),
+          text: text.trim(),
+          actorUserId,
+        });
+        await safeAudit(
+          "external_channel.test_sent",
+          binding.id,
+          {
+            kind: binding.kind,
+            externalChatId: externalChatId.trim(),
+            messageCount: sent.messageIds.length,
+            refreshedToken: sent.refreshedToken,
+          },
+          actorUserId,
+        );
+        return {
+          ok: true,
+          messageIds: sent.messageIds,
+          refreshedToken: sent.refreshedToken,
+        };
+      } catch (error) {
+        await safeAudit(
+          "external_channel.failed",
+          binding.id,
+          {
+            kind: binding.kind,
+            reason: "test_message_failed",
+            error: error instanceof Error ? error.message : String(error),
+          },
+          actorUserId,
+        );
+        return {
+          ok: false,
+          status: 502,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to send test message.",
+        };
+      }
+    },
+
     async handleWebhook({ kind, bindingId, headers, rawBody }) {
       const adapter = deps.adapters.get(kind);
       if (!adapter) {
@@ -191,27 +535,6 @@ export function createExternalChannelBridge(
         };
       }
 
-      let accessToken: string;
-      try {
-        accessToken = await decryptCredentialForUse(
-          deps.vault.encryptionKey,
-          deps.vault.reader,
-          binding.credentialId,
-        );
-      } catch (error) {
-        await safeAudit("external_channel.failed", binding.id, {
-          kind: binding.kind,
-          agentId: binding.agentId,
-          externalChatId: inbound.externalChatId,
-          reason: "access_token_unavailable",
-          detail: error instanceof Error ? error.message : String(error),
-        });
-        return {
-          status: 502,
-          body: { error: "Channel access token credential could not be read." },
-        };
-      }
-
       const conversation = await deps.store.getConversation(
         binding.id,
         inbound.externalChatId,
@@ -227,11 +550,13 @@ export function createExternalChannelBridge(
           channelName: binding.name,
         });
 
-        const sent = await adapter.sendReply({
+        const sent = await sendWithAutoRefresh({
+          bindingId: binding.id,
+          kind: binding.kind,
+          config: binding.config,
+          credentialId: binding.credentialId,
           externalChatId: inbound.externalChatId,
           text: reply.text,
-          config: binding.config,
-          accessToken,
         });
 
         await deps.store.saveConversationTurn({
@@ -250,6 +575,7 @@ export function createExternalChannelBridge(
           threadId,
           replyLength: reply.text.length,
           messageCount: sent.messageIds.length,
+          refreshedToken: sent.refreshedToken,
         });
 
         return {
@@ -259,6 +585,7 @@ export function createExternalChannelBridge(
             replied: true,
             threadId,
             messageIds: sent.messageIds,
+            refreshedToken: sent.refreshedToken,
           },
         };
       } catch (error) {

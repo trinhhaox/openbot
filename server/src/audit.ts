@@ -150,6 +150,8 @@ export const auditEventTypes = [
   "external_channel.reply_sent",
   "external_channel.refused",
   "external_channel.failed",
+  "external_channel.token_refreshed",
+  "external_channel.test_sent",
 ] as const;
 
 export type AuditEventType = (typeof auditEventTypes)[number];

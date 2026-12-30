@@ -4,15 +4,17 @@ import {
   type UseMutationOptions,
 } from "@tanstack/react-query";
 
+export type ExternalChannelKind = "zalo_oa" | "zalo_bot";
+
 export type ExternalChannelAdapterInfo = {
-  kind: "zalo_oa";
+  kind: ExternalChannelKind;
   displayName: string;
   description: string;
 };
 
 export type ExternalChannelBinding = {
   id: string;
-  kind: "zalo_oa";
+  kind: ExternalChannelKind;
   name: string;
   agentId: string;
   enabled: boolean;
@@ -25,7 +27,7 @@ export type ExternalChannelBinding = {
 };
 
 export type CreateExternalChannelPayload = {
-  kind: "zalo_oa";
+  kind: ExternalChannelKind;
   name: string;
   agentId: string;
   enabled: boolean;
@@ -37,6 +39,12 @@ export type CreateExternalChannelPayload = {
 export type UpdateExternalChannelPayload = {
   id: string;
   patch: Partial<Omit<CreateExternalChannelPayload, "kind">>;
+};
+
+export type TestExternalChannelPayload = {
+  id: string;
+  externalChatId: string;
+  text: string;
 };
 
 export const externalChannelKeys = {
@@ -162,6 +170,81 @@ export function deleteExternalChannelMutationOptions(
       await queryClient.invalidateQueries({
         queryKey: externalChannelKeys.all,
       });
+    },
+  };
+}
+
+export function refreshExternalChannelTokenMutationOptions(
+  queryClient: QueryClient,
+): UseMutationOptions<
+  { ok: true; credentialId: string; expiresInSeconds?: number },
+  Error,
+  string
+> {
+  return {
+    mutationFn: async (id) => {
+      const response = await fetch(
+        `/api/admin/external-channels/${encodeURIComponent(id)}/refresh-token`,
+        {
+          method: "POST",
+          credentials: "include",
+        },
+      );
+      const body = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        credentialId?: string;
+        expiresInSeconds?: number;
+        error?: string;
+      };
+      if (!response.ok || !body.ok || !body.credentialId) {
+        throw new Error(body.error ?? "Could not refresh token");
+      }
+      return {
+        ok: true,
+        credentialId: body.credentialId,
+        ...(body.expiresInSeconds !== undefined
+          ? { expiresInSeconds: body.expiresInSeconds }
+          : {}),
+      };
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: externalChannelKeys.all,
+      });
+    },
+  };
+}
+
+export function testExternalChannelMutationOptions(): UseMutationOptions<
+  { ok: true; messageIds: string[]; refreshedToken: boolean },
+  Error,
+  TestExternalChannelPayload
+> {
+  return {
+    mutationFn: async ({ id, externalChatId, text }) => {
+      const response = await fetch(
+        `/api/admin/external-channels/${encodeURIComponent(id)}/test`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ externalChatId, text }),
+        },
+      );
+      const body = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        messageIds?: string[];
+        refreshedToken?: boolean;
+        error?: string;
+      };
+      if (!response.ok || !body.ok) {
+        throw new Error(body.error ?? "Could not send test message");
+      }
+      return {
+        ok: true,
+        messageIds: body.messageIds ?? [],
+        refreshedToken: Boolean(body.refreshedToken),
+      };
     },
   };
 }

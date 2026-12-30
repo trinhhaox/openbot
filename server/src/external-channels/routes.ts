@@ -124,6 +124,7 @@ function parseUpdateBody(
 export function createExternalChannelAdminRoutes(deps: {
   store: ExternalChannelStore;
   adapters: ExternalChannelAdapterRegistry;
+  bridge?: ExternalChannelBridge;
   requireUser: MiddlewareHandler<{ Variables: AppVariables }>;
   auditStore?: AuditStore;
 }) {
@@ -280,6 +281,48 @@ export function createExternalChannelAdminRoutes(deps: {
     return context.json({ deleted: true });
   });
 
+  routes.post("/:id/refresh-token", async (context) => {
+    if (!deps.bridge) {
+      return context.json({ error: "Channel bridge is not configured." }, 503);
+    }
+    const result = await deps.bridge.refreshToken(
+      context.req.param("id"),
+      context.var.actor.id,
+    );
+    if (!result.ok) {
+      return context.json({ error: result.error }, result.status);
+    }
+    return context.json(result);
+  });
+
+  routes.post("/:id/test", async (context) => {
+    if (!deps.bridge) {
+      return context.json({ error: "Channel bridge is not configured." }, 503);
+    }
+    const body = await context.req.json().catch(() => null);
+    if (
+      !isPlainObject(body) ||
+      typeof body.externalChatId !== "string" ||
+      typeof body.text !== "string"
+    ) {
+      return context.json(
+        { error: "Test payload requires externalChatId and text." },
+        400,
+      );
+    }
+
+    const result = await deps.bridge.sendTestMessage({
+      bindingId: context.req.param("id"),
+      externalChatId: body.externalChatId,
+      text: body.text,
+      actorUserId: context.var.actor.id,
+    });
+    if (!result.ok) {
+      return context.json({ error: result.error }, result.status);
+    }
+    return context.json(result);
+  });
+
   return routes;
 }
 
@@ -292,6 +335,17 @@ export function createExternalChannelWebhookRoutes(
     const rawBody = await context.req.text();
     const result = await bridge.handleWebhook({
       kind: "zalo_oa",
+      bindingId: context.req.param("bindingId"),
+      headers: context.req.raw.headers,
+      rawBody,
+    });
+    return context.json(result.body, result.status);
+  });
+
+  routes.post("/zalo-bot/:bindingId", async (context) => {
+    const rawBody = await context.req.text();
+    const result = await bridge.handleWebhook({
+      kind: "zalo_bot",
       bindingId: context.req.param("bindingId"),
       headers: context.req.raw.headers,
       rawBody,

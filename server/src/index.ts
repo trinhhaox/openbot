@@ -40,6 +40,7 @@ import { createExternalChannelAdapterRegistry } from "./external-channels/adapte
 import { createAgUiExternalRunner } from "./external-channels/ag-ui-runner";
 import { createExternalChannelBridge } from "./external-channels/bridge";
 import { createExternalChannelStore } from "./external-channels/store";
+import { createZaloBotAdapter } from "./external-channels/zalo-bot";
 import { createZaloOaAdapter } from "./external-channels/zalo-oa";
 import { createPluginStore } from "./plugins/store";
 import {
@@ -288,6 +289,7 @@ process.on("unhandledRejection", (reason) => {
 
 const externalChannelAdapters = createExternalChannelAdapterRegistry([
   createZaloOaAdapter(),
+  createZaloBotAdapter(),
 ]);
 const externalChannelStore = createExternalChannelStore(database);
 const externalChannelBridge = createExternalChannelBridge({

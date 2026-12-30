@@ -5,7 +5,7 @@
  * interface so the bridge, audit trail, credential lookup, and admin UI stay platform-agnostic.
  */
 
-export const externalChannelKinds = ["zalo_oa"] as const;
+export const externalChannelKinds = ["zalo_oa", "zalo_bot"] as const;
 export type ExternalChannelKind = (typeof externalChannelKinds)[number];
 
 export type ExternalChannelBinding = {
@@ -45,6 +45,12 @@ export type ConfigValidationResult =
   | { ok: true; value: Record<string, unknown> }
   | { ok: false; error: string };
 
+export type RefreshedTokenBundle = {
+  accessToken: string;
+  refreshToken?: string;
+  expiresInSeconds?: number;
+};
+
 export type ExternalChannelAdapter = {
   readonly kind: ExternalChannelKind;
   readonly displayName: string;
@@ -63,6 +69,14 @@ export type ExternalChannelAdapter = {
     config: Record<string, unknown>;
     accessToken: string;
   }): Promise<{ messageIds: string[] }>;
+  /** Optional token refresh hook for OAuth-backed channels such as Zalo OA. */
+  refreshAccessToken?: (input: {
+    config: Record<string, unknown>;
+    refreshToken: string;
+    appSecret: string;
+  }) => Promise<RefreshedTokenBundle>;
+  /** Returns true when a sendReply error indicates an expired access token eligible for auto-refresh. */
+  isTokenExpiredError?: (error: unknown) => boolean;
 };
 
 export type ExternalChannelAdapterRegistry = {

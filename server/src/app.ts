@@ -377,6 +377,7 @@ export function createApp(
       createExternalChannelAdminRoutes({
         store: externalChannels.store,
         adapters: externalChannels.adapters,
+        bridge: externalChannels.bridge,
         requireUser,
         auditStore,
       }),

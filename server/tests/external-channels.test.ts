@@ -3,7 +3,11 @@ import { createApp } from "../src/app";
 import type { AuditEventInput, AuditStore } from "../src/audit";
 import type { DeploymentConfig } from "../src/config";
 import type { RegisteredAgent } from "../src/copilot";
-import { type CredentialSecretReader, encryptSecret } from "../src/credentials";
+import {
+  type CredentialSecretReader,
+  type CredentialStore,
+  encryptSecret,
+} from "../src/credentials";
 import {
   createExternalChannelAdapterRegistry,
   type ExternalChannelBinding,
@@ -17,6 +21,7 @@ import type {
   ExternalChannelConversation,
   ExternalChannelStore,
 } from "../src/external-channels/store";
+import { createZaloBotAdapter } from "../src/external-channels/zalo-bot";
 import {
   computeZaloOaSignature,
   createZaloOaAdapter,
@@ -109,23 +114,48 @@ function createMemoryAudit(): {
 }
 
 function createMemoryVault(secrets: Record<string, string>) {
-  const encrypted = new Map<string, string>();
+  const entries = new Map<
+    string,
+    { encryptedValue: string; revokedAt: Date | null }
+  >();
+  let seq = 1;
   const ready = Promise.all(
     Object.entries(secrets).map(async ([id, plaintext]) => {
-      encrypted.set(id, await encryptSecret(TEST_ENCRYPTION_KEY, plaintext));
+      entries.set(id, {
+        encryptedValue: await encryptSecret(TEST_ENCRYPTION_KEY, plaintext),
+        revokedAt: null,
+      });
     }),
   );
 
   const reader: CredentialSecretReader = {
     async readSecret(id) {
       await ready;
-      const value = encrypted.get(id);
-      if (!value) return null;
-      return { encryptedValue: value, revokedAt: null };
+      return entries.get(id) ?? null;
     },
   };
 
-  return { reader, encryptionKey: TEST_ENCRYPTION_KEY };
+  const store: CredentialStore = {
+    async create(value) {
+      await ready;
+      const id = `rotated-${seq++}`;
+      entries.set(id, {
+        encryptedValue: value.encryptedValue,
+        revokedAt: null,
+      });
+      return { id, revokedAt: null };
+    },
+    async revoke(id) {
+      await ready;
+      const existing = entries.get(id);
+      if (!existing) throw new Error("Credential was not found");
+      const revokedAt = new Date();
+      existing.revokedAt = revokedAt;
+      return revokedAt;
+    },
+  };
+
+  return { reader, store, encryptionKey: TEST_ENCRYPTION_KEY };
 }
 
 const minimalConfig: DeploymentConfig = {
@@ -577,5 +607,227 @@ describe("External channel bridge & routes", () => {
       { method: "DELETE" },
     );
     expect(deleteRes.status).toBe(200);
+  });
+
+  it("auto-refreshes expired Zalo OA access token (-216), rotates vault credentials, and retries reply", async () => {
+    const store = createMemoryStore();
+    const audit = createMemoryAudit();
+    const vault = createMemoryVault({
+      "cred-token": "expired-oa-token",
+      "cred-refresh": "old-refresh-token",
+      "cred-secret": "oa-app-secret",
+    });
+
+    const usedTokens: string[] = [];
+    const zaloOa = createZaloOaAdapter({
+      fetch: (async (url, init) => {
+        const urlStr = String(url);
+        if (urlStr.includes("/v4/oa/access_token")) {
+          const headers = new Headers(init?.headers);
+          expect(headers.get("secret_key")).toBe("oa-app-secret");
+          return new Response(
+            JSON.stringify({
+              access_token: "fresh-oa-token",
+              refresh_token: "fresh-refresh-token",
+              expires_in: "90000",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        const headers = new Headers(init?.headers);
+        const token = headers.get("access_token") ?? "";
+        usedTokens.push(token);
+        if (token === "expired-oa-token") {
+          return new Response(
+            JSON.stringify({
+              error: -216,
+              message: "Access token has expired",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: 0,
+            message: "Success",
+            data: { message_id: "z-msg-refreshed" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    const adapters = createExternalChannelAdapterRegistry([zaloOa]);
+    await store.createBinding({
+      id: "zalo-auto",
+      kind: "zalo_oa",
+      name: "Zalo Auto Refresh",
+      agentId: "assistant",
+      enabled: true,
+      credentialId: "cred-token",
+      webhookSecretCredentialId: "cred-secret",
+      config: {
+        appId: "app-777",
+        refreshTokenCredentialId: "cred-refresh",
+      },
+      createdBy: "admin-1",
+    });
+
+    const bridge = createExternalChannelBridge({
+      store,
+      adapters,
+      auditStore: audit.store,
+      vault,
+      resolveAgent: async () => null,
+      runAgentTurn: async () => ({ text: "" }),
+    });
+
+    const testResult = await bridge.sendTestMessage({
+      bindingId: "zalo-auto",
+      externalChatId: "user-88",
+      text: "Ping thu nghiem",
+      actorUserId: "admin-1",
+    });
+
+    expect(testResult).toEqual({
+      ok: true,
+      messageIds: ["z-msg-refreshed"],
+      refreshedToken: true,
+    });
+    expect(usedTokens).toEqual(["expired-oa-token", "fresh-oa-token"]);
+
+    const updatedBinding = await store.getBinding("zalo-auto");
+    expect(updatedBinding?.credentialId).not.toBe("cred-token");
+    expect(updatedBinding?.config.refreshTokenCredentialId).not.toBe(
+      "cred-refresh",
+    );
+    expect((await vault.reader.readSecret("cred-token"))?.revokedAt).not.toBe(
+      null,
+    );
+    expect((await vault.reader.readSecret("cred-refresh"))?.revokedAt).not.toBe(
+      null,
+    );
+    expect(audit.events.map((e) => e.eventType)).toContain(
+      "external_channel.token_refreshed",
+    );
+    expect(audit.events.map((e) => e.eventType)).toContain(
+      "external_channel.test_sent",
+    );
+  });
+
+  it("handles Zalo Bot Platform webhook verification, inbound parsing, and outbound sendMessage", async () => {
+    const store = createMemoryStore();
+    const audit = createMemoryAudit();
+    const vault = createMemoryVault({
+      "bot-token": "123456:zalo-bot-token",
+      "bot-secret": "my-webhook-secret",
+    });
+
+    const sentUrls: string[] = [];
+    const zaloBot = createZaloBotAdapter({
+      fetch: (async (url) => {
+        sentUrls.push(String(url));
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_id: "zb-1" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    const adapters = createExternalChannelAdapterRegistry([zaloBot]);
+
+    await store.createBinding({
+      id: "zbot-team",
+      kind: "zalo_bot",
+      name: "Zalo Bot Team",
+      agentId: "assistant",
+      enabled: true,
+      credentialId: "bot-token",
+      webhookSecretCredentialId: "bot-secret",
+      config: {},
+      createdBy: "admin-1",
+    });
+
+    const bridge = createExternalChannelBridge({
+      store,
+      adapters,
+      auditStore: audit.store,
+      vault,
+      resolveAgent: async () => ({
+        id: "assistant",
+        name: "General Assistant",
+        type: "remote_ag_ui",
+        endpoint: "http://agent-bot:4200",
+        standingMessage: {
+          id: "standing-role:assistant",
+          role: "system",
+          content: "You are General Assistant.",
+        },
+      }),
+      runAgentTurn: async ({ userMessage }) => ({
+        text: `Bot tra loi: ${userMessage}`,
+      }),
+      mintThreadId: () => "thread-zbot-1",
+    });
+
+    const app = createApp(
+      minimalConfig,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      audit.store,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { store, adapters, bridge },
+    );
+
+    const payload = JSON.stringify({
+      event_name: "message.text.received",
+      message: {
+        message_id: "in-1",
+        text: "Bao cao KPI",
+        chat: { id: "chat-99", chat_type: "PRIVATE" },
+        from: { id: "u-99", display_name: "Minh" },
+      },
+    });
+
+    const badRes = await app.request("/api/webhooks/zalo-bot/zbot-team", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-bot-api-secret-token": "wrong",
+      },
+      body: payload,
+    });
+    expect(badRes.status).toBe(401);
+
+    const okRes = await app.request("/api/webhooks/zalo-bot/zbot-team", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-bot-api-secret-token": "my-webhook-secret",
+      },
+      body: payload,
+    });
+    expect(okRes.status).toBe(200);
+    expect(sentUrls[0]).toBe(
+      "https://bot-api.zapps.me/bot123456%3Azalo-bot-token/sendMessage",
+    );
+
+    const conv = await store.getConversation("zbot-team", "chat-99");
+    expect(conv?.externalUserName).toBe("Minh");
+    expect(conv?.messages[1]?.content).toBe("Bot tra loi: Bao cao KPI");
   });
 });
